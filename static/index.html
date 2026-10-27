@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Mentor Match</title><link rel="stylesheet" href="/style.css"></head>
+<body><main>
+  <h1>Mentor Match</h1>
+  <p class="sub">STEM mentorship matching. Sign up, and we'll pair you after the deadline.</p>
+  <div class="card" id="status">Loading…</div>
+  <div class="card">
+    <a class="btn" href="/survey.html?role=mentee">I'm a mentee</a>
+    <a class="btn" href="/survey.html?role=mentor">I'm a mentor</a>
+    <a class="btn secondary" href="/lookup.html">Check my match</a>
+  </div>
+<script>
+const fmt = t => t ? new Date(t).toLocaleString() : "not set";
+fetch("/api/status").then(r => r.json()).then(s => {
+  const msg = {open:"Sign-ups are open.", closed:"Sign-ups are closed. Matching is coming up.",
+               matched:"Matches are made. Pairings will be sent soon.", released:"Pairings have been released."}[s.phase];
+  document.getElementById("status").innerHTML =
+    `<span class="pill">${s.phase}</span> ${msg}<br><small>Sign-up deadline: ${fmt(s.signup_deadline)} · Pairings sent: ${fmt(s.release_at)}</small>`;
+});
+</script></main></body></html>

@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Admin</title><link rel="stylesheet" href="/style.css"></head>
+<body><main>
+  <h1>Admin</h1>
+  <div class="card">
+    <label>Admin token</label>
+    <input type="password" id="token" placeholder="admin token">
+    <button id="load">Load</button>
+  </div>
+  <div id="panel" style="display:none">
+    <div class="card" id="summary"></div>
+
+    <h2>Schedule</h2>
+    <div class="card">
+      <label>Sign-up deadline</label><input type="datetime-local" id="signup_deadline">
+      <label>Run matching at (on or after the deadline)</label><input type="datetime-local" id="matching_run_at">
+      <label>Send pairings at</label><input type="datetime-local" id="release_at">
+      <button id="save">Save schedule</button>
+    </div>
+
+    <h2>Manual controls</h2>
+    <div class="card">
+      <button id="run">Run matching now</button>
+      <button id="release" class="secondary">Release pairings now</button>
+      <button id="reset" class="secondary">Reset matches (dev)</button>
+    </div>
+    <div id="msg"></div>
+
+    <h2>Matches</h2><div class="card" id="matches"></div>
+    <h2>Outbox (placeholder emails)</h2><div class="card" id="outbox"></div>
+  </div>
+<script>
+const $ = id => document.getElementById(id);
+const esc = s => String(s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const hdr = () => ({"Content-Type":"application/json", "X-Admin-Token": $("token").value});
+const toLocal = iso => { if (!iso) return ""; const d = new Date(iso); d.setMinutes(d.getMinutes() - d.getTimezoneOffset()); return d.toISOString().slice(0,16); };
+const toIso = v => v ? new Date(v).toISOString() : null;
+const fmt = t => t ? new Date(t).toLocaleString() : "—";
+const show = (t, ok=true) => $("msg").innerHTML = `<div class="msg ${ok ? "ok" : "err"}">${t}</div>`;
+
+async function api(path, method="GET", body) {
+  const res = await fetch(path, {method, headers: hdr(), body: body ? JSON.stringify(body) : undefined});
+  const d = await res.json();
+  if (!res.ok) { show(d.detail || "Error", false); throw new Error(d.detail); }
+  return d;
+}
+
+async function load() {
+  const d = await api("/api/admin/overview");
+  $("panel").style.display = "block";
+  sessionStorage.setItem("tok", $("token").value);
+  $("summary").innerHTML = `<span class="pill">${d.phase}</span><br>
+    Mentees: <b>${d.counts.mentees}</b> · Mentors: <b>${d.counts.mentors}</b> · Mentor capacity: <b>${d.counts.mentor_capacity}</b><br>
+    <small>Matched: ${fmt(d.settings.matched_at)} · Released: ${fmt(d.settings.released_at)}</small>`;
+  for (const k of ["signup_deadline","matching_run_at","release_at"]) $(k).value = toLocal(d.settings[k]);
+  $("matches").innerHTML = d.matches.length
+    ? `<table><tr><th>Mentee</th><th>Mentor</th><th>Score</th></tr>${d.matches.map(m => `<tr><td>${esc(m.mentee)}</td><td>${esc(m.mentor)}</td><td>${m.score}</td></tr>`).join("")}</table>`
+    : "No matches yet.";
+  $("outbox").innerHTML = d.outbox.length
+    ? `<table>${d.outbox.map(o => `<tr><td>${esc(o.to_email)}</td><td>${esc(o.subject)}</td></tr>`).join("")}</table>` : "Empty.";
+}
+
+$("load").onclick = () => load().catch(() => {});
+$("save").onclick = async () => {
+  await api("/api/admin/settings", "POST", {signup_deadline: toIso($("signup_deadline").value),
+    matching_run_at: toIso($("matching_run_at").value), release_at: toIso($("release_at").value)});
+  show("Schedule saved."); load();
+};
+$("run").onclick = async () => { const d = await api("/api/admin/run-matching", "POST"); show(`Matched ${d.matched}, unmatched ${d.unmatched}.`); load(); };
+$("release").onclick = async () => { const d = await api("/api/admin/release", "POST"); show(`Released. ${d.emails_sent} emails queued.`); load(); };
+$("reset").onclick = async () => { await api("/api/admin/reset", "POST"); show("Reset."); load(); };
+
+const saved = sessionStorage.getItem("tok"); if (saved) { $("token").value = saved; load().catch(() => {}); }
+</script></main></body></html>

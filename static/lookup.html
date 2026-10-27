@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Check my match</title><link rel="stylesheet" href="/style.css"></head>
+<body><main>
+  <h1>Check my match</h1>
+  <p class="sub">Enter the email you signed up with and your lookup code.</p>
+  <form id="form" class="card">
+    <label>Email</label><input type="text" name="email" required>
+    <label>Lookup code</label><input type="text" name="code" required>
+    <button type="submit">Look up</button>
+  </form>
+  <div id="out"></div>
+  <p><a href="/">← Home</a></p>
+<script>
+const esc = s => String(s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const form = document.getElementById("form"), out = document.getElementById("out");
+form.addEventListener("submit", async e => {
+  e.preventDefault();
+  const res = await fetch("/api/lookup", {method:"POST", headers:{"Content-Type":"application/json"},
+    body: JSON.stringify(Object.fromEntries(new FormData(form)))});
+  const d = await res.json();
+  if (!res.ok) { out.innerHTML = `<div class="msg err">${d.detail}</div>`; return; }
+  if (!d.released) { out.innerHTML = `<div class="msg">${d.message}</div>`; return; }
+  if (!d.matches.length) { out.innerHTML = `<div class="msg">No match this round. We'll follow up about next steps.</div>`; return; }
+  const who = d.role === "mentee" ? "Your mentor" : "Your mentees";
+  out.innerHTML = `<div class="card"><b>${who}</b><table>${d.matches.map(m => `<tr><td>${esc(m.name)}</td><td>${esc(m.email)}</td></tr>`).join("")}</table></div>`;
+});
+</script></main></body></html>
