@@ -15,7 +15,7 @@ export ANTHROPIC_API_KEY=sk-ant-...      # optional; without it the open-text pa
 
 ## Workflow
 1. People fill out the survey at https://duke-mentor-match.vercel.app (`/student`, `/mentor`). Each submission becomes a row in the Google Sheet.
-2. On the admin page: **Import responses** → choose the Sheet exported as CSV (File → Download → .csv). Re-import any time before matching; people are updated, not duplicated.
+2. On the admin page: **Import responses** → choose the Sheet exported as CSV (File → Download → .csv). Re-import any time before matching; people are updated, not duplicated. "Remove anyone who isn't in this file" (on by default) makes the database match the export exactly; untick it to add to who is already there.
 3. Set the schedule (sign-up deadline, matching run time, release time), or use the manual buttons.
 4. **Run matching**. Check *Matches*, *Needs review* and *All scores* (hover a score to see how it was built).
 5. **Release pairings**. Placeholder emails go to the outbox table; people can also look up their match with email + code.

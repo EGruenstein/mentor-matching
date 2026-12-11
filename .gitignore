@@ -5,5 +5,5 @@ venv/
 .env
 .env.*
 *.db
-sample_responses.csv
+sample_responses*.csv
 seed_test_data.py

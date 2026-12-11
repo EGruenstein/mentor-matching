@@ -16,21 +16,20 @@
       <p class="sub" style="margin-top:0">In the Google Sheet: File → Download → Comma-separated values (.csv). Re-importing updates people instead of duplicating them. Matching only uses whoever is imported, so import the final export before the matching run.</p>
       <input type="file" id="csv" accept=".csv,text/csv">
       <label style="font-weight:400;margin-top:10px"><input type="checkbox" id="inctest" style="width:auto"> Include test rows</label>
+      <label style="font-weight:400"><input type="checkbox" id="replace" style="width:auto" checked> Remove anyone who isn't in this file (use this when the file is the full Sheet export)</label>
       <button id="import">Import CSV</button>
       <div id="importOut"></div>
     </div>
 
-    <!-- <h2>2. Schedule</h2>
+    <h2>2. Schedule</h2>
     <div class="card">
       <label>Sign-up deadline (new responses after this are skipped on import)</label><input type="datetime-local" id="signup_deadline">
       <label>Run matching at (on or after the deadline)</label><input type="datetime-local" id="matching_run_at">
       <label>Send pairings at</label><input type="datetime-local" id="release_at">
       <button id="save">Save schedule</button>
-    </div> -->
+    </div>
 
-    <h2>2. Manual controls</h2>
-    <!-- <h2>3. Manual controls</h2> -->
-
+    <h2>3. Manual controls</h2>
     <div class="card">
       <button id="run">Run matching now</button>
       <button id="release" class="secondary">Release pairings now</button>
@@ -112,7 +111,7 @@ $("import").onclick = async () => {
   if (!f) return show("Choose the CSV file first.", false);
   const btn = $("import"); btn.disabled = true;
   try {
-    const r = await api("/api/admin/import-csv?include_tests=" + ($("inctest").checked ? "true" : "false"), "POST", await f.text(), true);
+    const r = await api("/api/admin/import-csv?include_tests=" + ($("inctest").checked ? "true" : "false") + "&replace=" + ($("replace").checked ? "true" : "false"), "POST", await f.text(), true);
     $("importOut").innerHTML = `<div class="msg ok">Read ${r.rows_read} rows: <b>${r.imported}</b> new, <b>${r.updated}</b> updated, <b>${r.removed}</b> removed. Now ${r.total_mentees} mentees and ${r.total_mentors} mentors.</div>` +
       (r.skipped.length ? `<p class="sub">Skipped</p><table><tr><th>Row</th><th>Name</th><th>Why</th></tr>${r.skipped.map(s => `<tr><td>${s.row}</td><td>${esc(s.name)}</td><td>${esc(s.reason)}</td></tr>`).join("")}</table>` : "") +
       (r.warnings.length ? `<p class="sub">Imported, but check</p><table>${r.warnings.map(w => `<tr><td>${w.row}</td><td>${esc(w.name)}</td><td>${esc(w.warning)}</td></tr>`).join("")}</table>` : "");
@@ -122,15 +121,27 @@ $("import").onclick = async () => {
 };
 
 $("run").onclick = async () => {
-  const btn = $("run"); btn.disabled = true; btn.textContent = "Running… (can take a minute with AI scoring)";
-  show("Running matching…");
+  const btn = $("run"); btn.disabled = true; btn.textContent = "Starting…";
+  show("Starting…");
   try {
-    const d = await api("/api/admin/run-matching", "POST");
-    const fails = d.log.filter(l => l.includes("failed"));
-    show(`Matched ${d.matched}, unmatched ${d.unmatched}. AI open-text scoring used for ${d.ai_scored} of ${d.mentees} mentees` +
-         (d.ai_scored === 0 ? " (no API key set, or every call failed)." : ".") +
-         (fails.length ? "<br><small>" + fails.map(esc).join("<br>") + "</small>" : ""));
-    load();
+    await api("/api/admin/run-matching", "POST");
+    while (true) {
+      await new Promise(r => setTimeout(r, 1000));
+      const st = await api("/api/admin/run-status");
+      if (st.state === "running") {
+        btn.textContent = `Scoring ${st.done} of ${st.total}…`;
+        show(`Scoring mentees: <b>${st.done} of ${st.total}</b> done. With AI scoring this can take a few minutes.`);
+        continue;
+      }
+      if (st.state === "error") { show("Matching failed: " + esc(st.error), false); break; }
+      const d = st.result;
+      const fails = d.log.filter(l => l.includes("failed"));
+      show(`Matched ${d.matched}, unmatched ${d.unmatched}. AI open-text scoring used for ${d.ai_scored} of ${d.mentees} mentees` +
+           (d.ai_scored === 0 ? " (no API key set, or every call failed)." : ".") +
+           (fails.length ? "<br><small>" + fails.map(esc).join("<br>") + "</small>" : ""));
+      load();
+      break;
+    }
   } catch (e) { /* api() already showed the error */ }
   finally { btn.disabled = false; btn.textContent = "Run matching now"; }
 };

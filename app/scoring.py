@@ -1,16 +1,31 @@
-"""Pair scoring: Weighted sum of similarity terms, each in [0, 1]:
-  
+"""Pair scoring: one symmetric compatibility score w(mentee, mentor) in 0-100.
+
+Weighted sum of similarity terms, each in [0, 1]:
+  topic        how much of the mentee's asks the mentor offers (topic_* columns)
+  field        overlap of fields (overlap coefficient)             \\
+  sector       overlap of sectors                                   } share a pool of weight, split in
+  personality  Big Five closeness (or difference, per preference)  /  proportion to the pair's average
+                                                                      importance ratings (w_* columns)
+  style        scenario-style overlap + the four working-style sliders
+  logistics    cadence and call length agreement
+  text         (optional) Claude's rating of the open-text answers only
+Then penalties are subtracted: no shared time slot, no shared call format.
+
+Claude only ever sees the three open-text answers (no names, emails, or personality data), and the text
+term is capped at TEXT_WEIGHT of the score, so it can't dominate. Without ANTHROPIC_API_KEY the text term
+is dropped and the other weights are rescaled, so scores stay on the same 0-100 scale.
 """
 import json
 import math
 import os
+import threading
 from concurrent.futures import ThreadPoolExecutor
 
 from .surveys import CADENCE_ORDER, CALL_FORMATS, SLIDERS, TRAITS
 
 MODEL = os.environ.get("MATCH_MODEL", "claude-sonnet-5-5")
 
-# ----  weights - can be changed (sum to 1 when the text term is present) ----
+# ---- tunable weights (sum to 1 when the text term is present) ----
 TOPIC_WEIGHT = 0.30
 PREF_POOL = 0.40          # split between field / sector / personality by stated importance
 STYLE_WEIGHT = 0.15
@@ -22,9 +37,11 @@ PENALTY_NO_FORMAT = 10.0
 NEUTRAL_TEXT = 0.5        # used when a person has no typed text or the AI call failed
 
 
-def overlap_coeff(a, b):
-    a, b = set(a), set(b)
-    return len(a & b) / min(len(a), len(b)) if a and b else 0.0
+# ---------- components (each returns 0..1) ----------
+def coverage(mentee_set, mentor_set):
+    """Share of the mentee's selections that the mentor also selected: |A ∩ B| / |A|. 0 if either is empty."""
+    a, b = set(mentee_set), set(mentor_set)
+    return len(a & b) / len(a) if a and b else 0.0
 
 
 def topic_fit(mentee, mentor):
@@ -53,7 +70,7 @@ def cadence_fit(a, b):
         return 1.0
     if a in CADENCE_ORDER and b in CADENCE_ORDER:
         return 1 - abs(CADENCE_ORDER[a] - CADENCE_ORDER[b]) / 2
-    return 0.5 
+    return 0.5  # "As needed" vs a fixed cadence
 
 
 def length_fit(a, b):
@@ -78,8 +95,8 @@ def pair_score(mentee, mentor, text=None):
     """Return (score 0-100, detail dict). text is the 0-1 open-text fit, or None to leave it out."""
     parts = {
         "topic": topic_fit(mentee, mentor),
-        "field": overlap_coeff(mentee["fields"], mentor["fields"]),
-        "sector": overlap_coeff(mentee["sectors"], mentor["sectors"]),
+        "field": coverage(mentee["fields"], mentor["fields"]),
+        "sector": coverage(mentee["sectors"], mentor["sectors"]),
         "personality": personality_fit(mentee, mentor),
         "style": style_fit(mentee, mentor),
         "logistics": (cadence_fit(mentee["cadence"], mentor["cadence"])
@@ -103,13 +120,27 @@ def pair_score(mentee, mentor, text=None):
     return round(score, 1), detail
 
 
-# AI scoring of the open text answers
+# ---------- AI scoring of the open-text answers ----------
 def text_of(p):
     t = p["data"].get("text", {})
     labels = [("success", "What would make this mentorship worthwhile"),
               ("three_words", "Three words a friend would use"),
               ("weekend_problem", "A problem they'd happily lose a weekend to")]
     return "\n".join(f"{lab}: {t[k]}" for k, lab in labels if t.get(k))
+
+
+def parse_scores(out):
+    """Pull the first JSON object out of the reply, ignoring any text or extra objects around it."""
+    dec, i = json.JSONDecoder(), out.find("{")
+    while i != -1:
+        try:
+            raw, _ = dec.raw_decode(out[i:])
+            if isinstance(raw, dict) and raw:
+                return {int(k): max(0.0, min(100.0, float(v))) for k, v in raw.items()}
+        except (ValueError, TypeError):
+            pass
+        i = out.find("{", i + 1)
+    raise ValueError("no JSON scores in the AI reply")
 
 
 def llm_text_scores(mentee, mentors):
@@ -124,19 +155,27 @@ def llm_text_scores(mentee, mentors):
         f"<mentee>\n{text_of(mentee)}\n</mentee>\n\n{block}\n\n"
         'Reply with only JSON like {"<mentor id>": <score>, ...} covering every mentor id.'
     )
-    resp = anthropic.Anthropic(api_key=os.environ["ANTHROPIC_API_KEY"].strip()).messages.create(
-        model=MODEL, max_tokens=4000, messages=[{"role": "user", "content": prompt}])
-    # the response can start with a thinking block, so join only the text blocks
-    out = "".join(b.text for b in resp.content if getattr(b, "type", None) == "text")
-    raw = json.loads(out[out.index("{"): out.rindex("}") + 1])
-    scores = {int(k): max(0.0, min(100.0, float(v))) for k, v in raw.items()}
+    client = anthropic.Anthropic(api_key=os.environ["ANTHROPIC_API_KEY"].strip())
+    last = None
+    for _ in range(2):  # one retry: a bad reply or a dropped connection shouldn't cost a mentee their text score
+        try:
+            resp = client.messages.create(model=MODEL, max_tokens=4000,
+                                          messages=[{"role": "user", "content": prompt}])
+            # the response can start with a thinking block, so join only the text blocks
+            out = "".join(b.text for b in resp.content if getattr(b, "type", None) == "text")
+            scores = parse_scores(out)
+            break
+        except Exception as exc:
+            last = exc
+    else:
+        raise last
     missing = [m["id"] for m in mentors if m["id"] not in scores]
     if missing:
         raise ValueError(f"AI omitted mentors {missing}")
     return scores
 
 
-def score_all(mentees, mentors):
+def score_all(mentees, mentors, on_progress=None):
     """Return (scores {(mentee_id, mentor_id): score}, log, methods {mentee_id: str}, details {pair: dict})."""
     use_llm = bool(os.environ.get("ANTHROPIC_API_KEY", "").strip())
 
@@ -160,8 +199,18 @@ def score_all(mentees, mentors):
             rows[m["id"]] = pair_score(e["data"], m["data"], t)
         return e, rows, method, err
 
+    done, lock = [0], threading.Lock()
+
+    def counted(e):
+        out = one(e)
+        if on_progress:
+            with lock:
+                done[0] += 1
+                on_progress(done[0], len(mentees))
+        return out
+
     with ThreadPoolExecutor(max_workers=5) as pool:  # per-mentee AI calls are independent
-        results = list(pool.map(one, mentees))
+        results = list(pool.map(counted, mentees))
 
     scores, details, methods, log = {}, {}, {}, []
     for e, rows, method, err in results:

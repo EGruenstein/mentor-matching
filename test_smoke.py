@@ -235,3 +235,73 @@ with TestClient(app) as c:
         cx.execute("INSERT INTO matches (mentee_id, mentor_id, score) VALUES (9999, 9998, 50)")
     assert c.get("/api/admin/overview", headers=H).status_code == 200
 print("orphan rows check passed")
+
+# ---------- 7. manual run is a background job with a live counter ----------
+wipe()
+seen = []
+sheet_import.import_csv(S.to_csv(S.build_rows()))
+_m, _t = db.participants("mentee"), db.participants("mentor")
+scoring.score_all(_m, _t, lambda d, t: seen.append((d, t)))
+assert [d for d, _ in seen] == list(range(1, len(_m) + 1)) and seen[-1] == (len(_m), len(_m)), seen
+with TestClient(app) as c:
+    r = c.post("/api/admin/run-matching", headers=H)
+    assert r.status_code == 200 and r.json() == {"started": True, "total": len(_m)}, r.text
+    for _ in range(60):
+        st = c.get("/api/admin/run-status", headers=H).json()
+        if st["state"] != "running":
+            break
+        time.sleep(0.2)
+    assert st["state"] == "done" and st["done"] == st["total"] == len(_m) and st["result"]["mentees"] == len(_m), st
+    assert c.get("/api/admin/run-status").status_code == 401
+    wipe()
+    assert c.post("/api/admin/run-matching", headers=H).status_code == 422         # nobody imported
+print("live counter checks passed")
+
+# ---------- 8. replace=True makes the database match the file exactly ----------
+wipe()
+sheet_import.import_csv(S.to_csv(S.build_rows()))                       # 15 people
+big = S.to_csv(S.build_large())                                          # a different set of people
+assert sheet_import.import_csv(big)["total_mentees"] == 32               # default is additive (10 + 22)
+r = sheet_import.import_csv(big, replace=True)
+assert r["removed"] == 15 and r["total_mentees"] == 22 and r["total_mentors"] == 20, r
+assert not any(p["email"] == "ana.torres@example.edu" for p in db.participants())
+with TestClient(app) as c:
+    assert c.post("/api/admin/import-csv?replace=true", content=S.to_csv(S.build_rows()), headers=H).json()["total_mentees"] == 10
+print("replace import checks passed")
+
+# ---------- 9. a messy AI reply still parses; one bad reply is retried ----------
+assert scoring.parse_scores('{"1": 80, "2": 55}\n{"note": "x"}') == {1: 80.0, 2: 55.0}          # the 'Extra data' case
+assert scoring.parse_scores('Sure! Here you go:\n```json\n{"1": 120, "2": -5}\n```\nHope that helps {ok}') == {1: 100.0, 2: 0.0}
+try:
+    scoring.parse_scores("no scores here")
+    raise AssertionError("expected ValueError")
+except ValueError:
+    pass
+calls = []
+
+
+class FlakyMessages:
+    def create(self, **kw):
+        calls.append(1)
+        ok = '{"%s": 70}' % __import__("re").findall(r'<mentor id="(\d+)">', kw["messages"][0]["content"])[0]
+        text = "oops" if len(calls) == 1 else ok
+        return types.SimpleNamespace(content=[types.SimpleNamespace(type="text", text=text)])
+
+
+fake2 = types.ModuleType("anthropic")
+fake2.Anthropic = lambda **kw: types.SimpleNamespace(messages=FlakyMessages())
+sys.modules["anthropic"] = fake2
+os.environ["ANTHROPIC_API_KEY"] = "fake"
+one_mentor = [{"id": 5, "data": {"text": {"success": "x"}}}]
+assert scoring.llm_text_scores({"id": 1, "data": {"text": {"success": "y"}}}, one_mentor) == {5: 70.0} and len(calls) == 2
+del os.environ["ANTHROPIC_API_KEY"], sys.modules["anthropic"]
+print("AI reply parsing checks passed")
+
+# ---------- 10. field/sector = share of the MENTEE's picks the mentor covers ----------
+assert scoring.coverage(["Biology", "Chemistry"], ["Biology", "Neuroscience", "Chemistry"]) == 1.0
+assert scoring.coverage(["Big tech", "Startup"], ["Startup", "Quant", "Government"]) == 0.5
+ten = [f"F{i}" for i in range(10)]
+assert scoring.coverage(ten, ["F0", "F1"]) == 0.2                    # not 1.0, as the old min-size version gave
+assert scoring.coverage(["F0"], ten) == 1.0                          # a broad mentor isn't penalized
+assert scoring.coverage([], ["F0"]) == 0.0 and scoring.coverage(["F0"], []) == 0.0
+print("coverage checks passed")

@@ -2,6 +2,7 @@ import asyncio
 import json
 import os
 import secrets
+import threading
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -14,11 +15,14 @@ from . import db, sheet_import
 from .matching import deferred_acceptance
 from .scoring import score_all
 
-ADMIN_TOKEN = os.environ.get("ADMIN_TOKEN", "admin")
+ADMIN_TOKEN = os.environ.get("ADMIN_TOKEN", "admin")  # CHANGE for anything real
+# Pairs scoring below this are never matched (they go to the review list). Uncalibrated: tune on real data.
 MIN_SCORE = float(os.environ.get("MIN_SCORE", "60"))
 STATIC = Path(__file__).resolve().parent.parent / "static"
 SETTING_KEYS = ["signup_deadline", "matching_run_at", "release_at"]
 
+
+# ---------- helpers ----------
 def now() -> datetime:
     return datetime.now(timezone.utc)
 
@@ -38,18 +42,18 @@ def phase() -> str:
 
 
 def send_email(to, subject, body):
-    """PLACEHOLDER: writes to the outbox table and prints. Need to add in real email function"""
+    """PLACEHOLDER: writes to the outbox table and prints. Swap in SMTP/SendGrid here."""
     with db.conn() as c:
         c.execute("INSERT INTO outbox(to_email,subject,body,created_at) VALUES(?,?,?,?)",
                   (to, subject, body, db.now_iso()))
     print(f"[email -> {to}] {subject}")
 
 
-def run_matching() -> dict:
+def run_matching(on_progress=None) -> dict:
     mentees, mentors = db.participants("mentee"), db.participants("mentor")
     if not mentees or not mentors:
-        raise ValueError("Need at least one mentee and one mentor")
-    scores, log, methods, details = score_all(mentees, mentors)
+        raise ValueError("Need at least one mentee and one mentor. Import the survey responses first.")
+    scores, log, methods, details = score_all(mentees, mentors, on_progress)
     capacity = {m["id"]: int(m["data"]["capacity"]) for m in mentors}
     assignment = deferred_acceptance([e["id"] for e in mentees], [m["id"] for m in mentors],
                                      capacity, scores, MIN_SCORE)
@@ -211,14 +215,15 @@ def overview(x_admin_token: str = Header(None)):
 
 
 @app.post("/api/admin/import-csv")
-async def admin_import(request: Request, include_tests: bool = False, x_admin_token: str = Header(None)):
+async def admin_import(request: Request, include_tests: bool = False, replace: bool = False,
+                       x_admin_token: str = Header(None)):
     """Body = the survey Sheet exported as CSV (File > Download > .csv)."""
     admin(x_admin_token)
     if db.get_setting("matched_at"):
         raise HTTPException(409, "Matching has already run. Click 'Reset matches' before importing again.")
     text = (await request.body()).decode("utf-8-sig", errors="replace")
     try:
-        report = await asyncio.to_thread(sheet_import.import_csv, text, include_tests)
+        report = await asyncio.to_thread(sheet_import.import_csv, text, include_tests, replace)
     except ValueError as exc:
         raise HTTPException(422, str(exc))
     db.set_setting("last_import_at", db.now_iso())
@@ -240,15 +245,41 @@ def set_settings(body: dict, x_admin_token: str = Header(None)):
     return {"ok": True}
 
 
+RUN = {"state": "idle", "done": 0, "total": 0, "result": None, "error": None}
+RUN_LOCK = threading.Lock()
+
+
+def _run_in_background():
+    def progress(done, total):
+        RUN["done"], RUN["total"] = done, total
+    try:
+        RUN["result"] = run_matching(progress)
+        RUN["state"] = "done"
+    except Exception as exc:  # shown on the admin page instead of dying silently
+        RUN["error"], RUN["state"] = f"{type(exc).__name__}: {exc}", "error"
+
+
 @app.post("/api/admin/run-matching")
 def admin_run(x_admin_token: str = Header(None)):
+    """Starts matching in the background; poll /api/admin/run-status for 'scored X of Y'."""
     admin(x_admin_token)
     if db.get_setting("released_at"):
         raise HTTPException(409, "Pairings already released; reset first")
-    try:
-        return run_matching()
-    except ValueError as exc:
-        raise HTTPException(422, str(exc))
+    total = len(db.participants("mentee"))
+    if not total or not db.participants("mentor"):
+        raise HTTPException(422, "Need at least one mentee and one mentor. Import the survey responses first.")
+    with RUN_LOCK:
+        if RUN["state"] == "running":
+            raise HTTPException(409, "Matching is already running")
+        RUN.update(state="running", done=0, total=total, result=None, error=None)
+    threading.Thread(target=_run_in_background, daemon=True).start()
+    return {"started": True, "total": total}
+
+
+@app.get("/api/admin/run-status")
+def admin_run_status(x_admin_token: str = Header(None)):
+    admin(x_admin_token)
+    return dict(RUN)
 
 
 @app.post("/api/admin/release")

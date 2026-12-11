@@ -1,4 +1,13 @@
 """Import the survey Google Sheet (exported as CSV) into the participants table.
+
+Rules:
+  * One person per email. Same response_id -> that row is updated; same email with a different
+    response_id (e.g. took the survey on a second browser) -> the newest submission wins.
+  * Skipped: test rows, rows that failed BOTH attention checks, incomplete rows, and brand-new
+    responses submitted after the sign-up deadline. (Someone who already signed up before the deadline
+    can still edit their answers afterwards, because an edit changes submitted_at.)
+  * A person already imported whose row is now excluded (e.g. flagged after an edit) is removed.
+  * Never touches rows more than it has to: existing lookup codes are kept on update.
 """
 import csv
 import io
@@ -118,8 +127,9 @@ def normalize(row):
     return record, None, warnings
 
 
-def import_csv(text, include_tests=False):
-    """Import CSV text. Returns a report dict. Raises ValueError if it isn't a survey export."""
+def import_csv(text, include_tests=False, replace=False):
+    """Import CSV text. Returns a report dict. Raises ValueError if it isn't a survey export.
+    replace=True also removes every imported person who is not in this file (the file is the full list)."""
     reader = csv.DictReader(io.StringIO(text.lstrip("﻿")))
     missing = [c for c in REQUIRED_COLUMNS if c not in (reader.fieldnames or [])]
     if missing:
@@ -185,7 +195,11 @@ def import_csv(text, include_tests=False):
             except Exception as exc:  # e.g. email clash after someone changed their email
                 skip(label, f"could not save ({type(exc).__name__})")
         accepted_ids = {rec["response_id"] for rec, _ in accepted.values()}
-        for rid in excluded_ids - accepted_ids:
+        gone = set(excluded_ids - accepted_ids)
+        if replace:
+            gone |= {r["response_id"] for r in c.execute(
+                "SELECT response_id FROM participants WHERE response_id IS NOT NULL")} - accepted_ids
+        for rid in gone:
             cur = c.execute("DELETE FROM participants WHERE response_id=?", (rid,))
             report["removed"] += cur.rowcount
         counts = {r["role"]: r["n"] for r in c.execute(
