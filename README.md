@@ -1,26 +1,53 @@
 # Mentor Match (prototype)
 
-Survey → SQLite → stable matching with AI pair scores → scheduled release of pairings.
+Survey (Vercel) → Google Sheet → CSV import → one compatibility score per pair → stable matching → scheduled release of pairings.
 
 ## Run it
 ```
-pip install -r requirements.txt
+.venv/bin/python -m pip install -r requirements.txt
 export ADMIN_TOKEN=pick-something        # defaults to "admin" for dev
-export ANTHROPIC_API_KEY=sk-ant-...      # optional; without it, a keyword-overlap placeholder scores pairs
-uvicorn app.main:app --reload
+export ANTHROPIC_API_KEY=sk-ant-...      # optional; without it the open-text part of the score is simply left out
+.venv/bin/python -m uvicorn app.main:app --reload
 ```
-- `/` landing + status · `/survey.html?role=mentee|mentor` · `/lookup.html` · `/admin.html`
-- `python test_smoke.py` runs a stability check and the full flow with a throwaway DB.
+- `/admin.html` is the control panel. `/lookup.html` lets people check their match after release.
+- `python3 test_smoke.py` runs the tests (throwaway DB, no key or network).
+- `python3 seed_test_data.py [--edge-cases]` writes `sample_responses.csv`: FAKE responses in the exact Sheet format, for trying things out.
 
-## How it works
-1. **Surveys** are defined in `app/surveys.py`. Add a question there and it shows up in the form. Fields marked `"match": True` feed the AI scorer. Signup returns a lookup code (also "emailed").
-2. **Schedule** (admin page): sign-up deadline, matching run time, pairings release time. A background loop checks every 5s. Sign-ups close at the deadline; matching runs once at/after both the deadline and run time; release happens after matching once the release time passes.
-3. **Matching** (`app/scoring.py`, `app/matching.py`): for each mentee, Claude scores every mentor 0–100 (falls back to keyword overlap if no key or a call fails). Those scores become both sides' preferences, then mentee-proposing deferred acceptance respects mentor capacities. The AI only supplies scores; the stability guarantee comes from the algorithm. `blocking_pairs()` verifies stability.
-4. **Pairings**: release sends placeholder emails (rows in the `outbox` table, printed to console) and participants can look up their match with email + code.
+## Workflow
+1. People fill out the survey at https://duke-mentor-match.vercel.app (`/student`, `/mentor`). Each submission becomes a row in the Google Sheet.
+2. On the admin page: **Import responses** → choose the Sheet exported as CSV (File → Download → .csv). Re-import any time before matching; people are updated, not duplicated.
+3. Set the schedule (sign-up deadline, matching run time, release time), or use the manual buttons.
+4. **Run matching**. Check *Matches*, *Needs review* and *All scores* (hover a score to see how it was built).
+5. **Release pairings**. Placeholder emails go to the outbox table; people can also look up their match with email + code.
 
-## Placeholders to replace later
-- `send_email()` in `app/main.py` (SMTP/SendGrid)
-- `lexical_scores()` in `app/scoring.py` (embeddings, real features from the lit review)
-- Mentor-side preferences (currently the same symmetric score; mentors have no separate ranking)
-- Admin auth (single shared token), per-pair LLM calls (batch/cache at scale), `MIN_SCORE` cutoff (env var, default 0)
-- Unmatched mentees just get a "no match this round" message
+The scheduler only matches who has been imported. Import the final export before the matching run.
+
+## Import rules (`app/sheet_import.py`)
+- One person per email: same `response_id` updates the row; same email from another browser keeps the newest submission.
+- Skipped: test rows (name starts with "test" or a @test.com / @example.com email, unless "Include test rows" is ticked), rows that failed **both** attention checks, incomplete rows (no personality scores or topics), mentors without capacity 1–5, and brand-new responses after the sign-up deadline. People who signed up before the deadline can still edit afterwards.
+- Imported but flagged under *Heads-up*: failed one attention check; voice-only answers (need transcription).
+- Import is locked once matching has run (click *Reset matches* first).
+
+## The score (`app/scoring.py`)
+One symmetric score 0–100 per (mentee, mentor) pair, a weighted sum of terms in [0, 1]:
+
+| Term | Weight | From |
+|---|---|---|
+| Topic coverage (how much of the mentee's asks the mentor offers) | 0.30 | `topic_*` |
+| Field, sector, personality | 0.40 pool, split by the pair's average stated importance | `fields`, `sectors`, `big5_*`, `w_*`, `similar_vs_different` |
+| Style (scenario styles + four sliders) | 0.15 | `style_*`, sliders |
+| Logistics (cadence, call length) | 0.05 | `cadence`, `call_length` |
+| Open text, rated by Claude | 0.10 (left out and others rescaled if no API key) | `success`, `three_words`, `weekend_problem` |
+
+Penalties (points): no shared time slot −20, no shared call format −10 (texting doesn't count as a call format). `mentors_wanted` is ignored (one mentor per mentee). All numbers are constants at the top of `scoring.py`.
+
+The AI sees only the three open-text answers. No names, emails, or personality data. Because the text term is capped at 10% of the score, it can't dominate (or be gamed much by prompt-like text in an answer).
+
+## Matching (`app/matching.py`)
+Mentee-proposing deferred acceptance with mentor capacities, using the single score for both sides. Pairs below `MIN_SCORE` (env var, default 60, uncalibrated) are never matched; those mentees appear in *Needs review*. Stability is checked by `blocking_pairs()` in the tests.
+
+## Still placeholders
+- `send_email()` in `app/main.py` (SMTP/SendGrid). The survey promises an email when matches go out.
+- Reading the Sheet directly (Google Sheets API) instead of a CSV export.
+- Transcribing voice answers; applying `avoid` (free text, so currently for a human to read).
+- Admin auth is a single shared token; `MIN_SCORE` and the weights need tuning on real data.

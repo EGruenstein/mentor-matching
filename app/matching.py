@@ -1,9 +1,4 @@
-"""Stable many-to-one matching (mentees propose, mentors have capacities).
-
-This is mentee-proposing deferred acceptance (Gale-Shapley / hospital-residents).
-Preferences on both sides come from the same pair score, so mentors rank mentees by
-how good the pair is. Pairs below min_score are treated as unacceptable (incomplete lists).
-Mentee-proposing => truthful reporting is a dominant strategy for mentees (Roth 1982/1985).
+"""Stable many-to-one matching
 """
 
 

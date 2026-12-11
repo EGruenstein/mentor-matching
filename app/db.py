@@ -13,13 +13,22 @@ CREATE TABLE IF NOT EXISTS participants (
     email TEXT NOT NULL UNIQUE,
     code TEXT NOT NULL,
     data TEXT NOT NULL,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    response_id TEXT
 );
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
 CREATE TABLE IF NOT EXISTS matches (
     mentee_id INTEGER PRIMARY KEY REFERENCES participants(id),
     mentor_id INTEGER NOT NULL REFERENCES participants(id),
     score REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS scores (
+    mentee_id INTEGER NOT NULL,
+    mentor_id INTEGER NOT NULL,
+    score REAL NOT NULL,
+    method TEXT NOT NULL,
+    detail TEXT,
+    PRIMARY KEY (mentee_id, mentor_id)
 );
 CREATE TABLE IF NOT EXISTS outbox (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -35,6 +44,14 @@ def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def parse_ts(ts):
+    """ISO timestamp -> aware datetime. Accepts the trailing 'Z' that browsers and the survey write."""
+    if not ts:
+        return None
+    d = datetime.fromisoformat(str(ts).strip().replace("Z", "+00:00"))
+    return d if d.tzinfo else d.replace(tzinfo=timezone.utc)
+
+
 @contextmanager
 def conn():
     c = sqlite3.connect(DB_PATH)
@@ -47,8 +64,14 @@ def conn():
 
 
 def init():
+    """Create tables, and add columns that older databases don't have yet."""
     with conn() as c:
         c.executescript(SCHEMA)
+        if "response_id" not in {r["name"] for r in c.execute("PRAGMA table_info(participants)")}:
+            c.execute("ALTER TABLE participants ADD COLUMN response_id TEXT")
+        if "detail" not in {r["name"] for r in c.execute("PRAGMA table_info(scores)")}:
+            c.execute("ALTER TABLE scores ADD COLUMN detail TEXT")
+        c.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_participants_rid ON participants(response_id)")
 
 
 def get_setting(key, default=None):
@@ -67,9 +90,10 @@ def set_setting(key, value):
 
 
 def participants(role=None):
-    q, args = "SELECT * FROM participants", ()
+    """Imported survey respondents only (rows from the old in-app surveys have no response_id and are ignored)."""
+    q, args = "SELECT * FROM participants WHERE response_id IS NOT NULL", ()
     if role:
-        q, args = q + " WHERE role=?", (role,)
+        q, args = q + " AND role=?", (role,)
     with conn() as c:
         rows = c.execute(q + " ORDER BY id", args).fetchall()
     out = []

@@ -1,7 +1,7 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Admin</title><link rel="stylesheet" href="/style.css"></head>
-<body><main>
+<body><main style="max-width:900px">
   <h1>Admin</h1>
   <div class="card">
     <label>Admin token</label>
@@ -11,52 +11,91 @@
   <div id="panel" style="display:none">
     <div class="card" id="summary"></div>
 
-    <h2>Schedule</h2>
+    <h2>1. Import survey responses</h2>
     <div class="card">
-      <label>Sign-up deadline</label><input type="datetime-local" id="signup_deadline">
+      <p class="sub" style="margin-top:0">In the Google Sheet: File → Download → Comma-separated values (.csv). Re-importing updates people instead of duplicating them. Matching only uses whoever is imported, so import the final export before the matching run.</p>
+      <input type="file" id="csv" accept=".csv,text/csv">
+      <label style="font-weight:400;margin-top:10px"><input type="checkbox" id="inctest" style="width:auto"> Include test rows</label>
+      <button id="import">Import CSV</button>
+      <div id="importOut"></div>
+    </div>
+
+    <!-- <h2>2. Schedule</h2>
+    <div class="card">
+      <label>Sign-up deadline (new responses after this are skipped on import)</label><input type="datetime-local" id="signup_deadline">
       <label>Run matching at (on or after the deadline)</label><input type="datetime-local" id="matching_run_at">
       <label>Send pairings at</label><input type="datetime-local" id="release_at">
       <button id="save">Save schedule</button>
-    </div>
+    </div> -->
 
-    <h2>Manual controls</h2>
+    <h2>2. Manual controls</h2>
+    <!-- <h2>3. Manual controls</h2> -->
+
     <div class="card">
       <button id="run">Run matching now</button>
       <button id="release" class="secondary">Release pairings now</button>
       <button id="reset" class="secondary">Reset matches (dev)</button>
+      <button id="clear" class="secondary">Clear imported data (dev)</button>
     </div>
     <div id="msg"></div>
 
     <h2>Matches</h2><div class="card" id="matches"></div>
+    <h2>Needs review</h2><div class="card" id="review"></div>
+    <h2>All scores</h2><div class="card" id="grid"></div>
+    <h2>Heads-up on responses</h2><div class="card" id="warnings"></div>
     <h2>Outbox (placeholder emails)</h2><div class="card" id="outbox"></div>
   </div>
 <script>
 const $ = id => document.getElementById(id);
 const esc = s => String(s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
-const hdr = () => ({"Content-Type":"application/json", "X-Admin-Token": $("token").value});
+const hdr = json => ({...(json ? {"Content-Type":"application/json"} : {}), "X-Admin-Token": $("token").value});
 const toLocal = iso => { if (!iso) return ""; const d = new Date(iso); d.setMinutes(d.getMinutes() - d.getTimezoneOffset()); return d.toISOString().slice(0,16); };
 const toIso = v => v ? new Date(v).toISOString() : null;
 const fmt = t => t ? new Date(t).toLocaleString() : "—";
 const show = (t, ok=true) => $("msg").innerHTML = `<div class="msg ${ok ? "ok" : "err"}">${t}</div>`;
 
-async function api(path, method="GET", body) {
-  const res = await fetch(path, {method, headers: hdr(), body: body ? JSON.stringify(body) : undefined});
+async function api(path, method="GET", body, raw=false) {
+  const res = await fetch(path, {method, headers: hdr(!raw), body: body === undefined ? undefined : (raw ? body : JSON.stringify(body))});
   const d = await res.json();
-  if (!res.ok) { show(d.detail || "Error", false); throw new Error(d.detail); }
+  if (!res.ok) { const m = typeof d.detail === "string" ? d.detail : "Error"; show(esc(m), false); throw new Error(m); }
   return d;
 }
+
+const tip = d => !d ? "" :
+  Object.entries(d.parts).map(([k, v]) => `${k} ${v}`).join(" · ") + ` → ${d.raw}` +
+  (Object.keys(d.penalties).length ? " − " + Object.entries(d.penalties).map(([k, v]) => `${k} ${v}`).join(", ") : "");
 
 async function load() {
   const d = await api("/api/admin/overview");
   $("panel").style.display = "block";
   sessionStorage.setItem("tok", $("token").value);
   $("summary").innerHTML = `<span class="pill">${d.phase}</span><br>
-    Mentees: <b>${d.counts.mentees}</b> · Mentors: <b>${d.counts.mentors}</b> · Mentor capacity: <b>${d.counts.mentor_capacity}</b><br>
-    <small>Matched: ${fmt(d.settings.matched_at)} · Released: ${fmt(d.settings.released_at)}</small>`;
+    Mentees: <b>${d.counts.mentees}</b> · Mentors: <b>${d.counts.mentors}</b> · Mentor seats: <b>${d.counts.mentor_capacity}</b><br>
+    <small>Last import: ${fmt(d.settings.last_import_at)} · Matched: ${fmt(d.settings.matched_at)} · Released: ${fmt(d.settings.released_at)}</small>`;
   for (const k of ["signup_deadline","matching_run_at","release_at"]) $(k).value = toLocal(d.settings[k]);
+
   $("matches").innerHTML = d.matches.length
     ? `<table><tr><th>Mentee</th><th>Mentor</th><th>Score</th></tr>${d.matches.map(m => `<tr><td>${esc(m.mentee)}</td><td>${esc(m.mentor)}</td><td>${m.score}</td></tr>`).join("")}</table>`
     : "No matches yet.";
+  $("review").innerHTML = d.review.length
+    ? `<table><tr><th>Mentee</th><th>Best mentor</th><th>Why unmatched</th></tr>${d.review.map(r => `<tr><td>${esc(r.mentee)}</td><td>${esc(r.best_mentor)} (${r.best_score})</td><td>${esc(r.reason)}</td></tr>`).join("")}</table>`
+    : (d.scores.length ? "Nobody needs review." : "Run matching first.");
+
+  const cell = {}; d.scores.forEach(s => { cell[s.mentee_id + "|" + s.mentor_id] = s; });
+  const hit = new Set(d.assignments.map(a => a.mentee_id + "|" + a.mentor_id));
+  $("grid").innerHTML = d.scores.length
+    ? `<div style="overflow-x:auto"><table><tr><th>Mentee</th>${d.mentors.map(m => `<th>${esc(m.name)}<br><small>${m.filled}/${m.capacity} seats</small></th>`).join("")}</tr>` +
+      d.mentees.map(e => `<tr><td>${esc(e.name)}</td>${d.mentors.map(m => {
+        const k = e.id + "|" + m.id, s = cell[k], v = s ? s.score : undefined;
+        const style = (hit.has(k) ? "font-weight:700;background:rgba(47,93,138,.25);" : "") + (v !== undefined && v < d.min_score ? "color:var(--muted);" : "");
+        return `<td style="${style}" title="${esc(tip(s && s.detail))}">${v ?? ""}</td>`; }).join("")}</tr>`).join("") +
+      `</table></div><small>Bold = assigned. Grey = below the minimum score (${d.min_score}). Hover a score to see how it was built.</small>`
+    : "Run matching to see every score.";
+
+  const warn = [...d.mentees, ...d.mentors].filter(p => p.warnings.length);
+  $("warnings").innerHTML = warn.length
+    ? `<table>${warn.map(p => `<tr><td>${esc(p.name)}</td><td>${esc(p.warnings.join("; "))}</td></tr>`).join("")}</table>`
+    : "None.";
   $("outbox").innerHTML = d.outbox.length
     ? `<table>${d.outbox.map(o => `<tr><td>${esc(o.to_email)}</td><td>${esc(o.subject)}</td></tr>`).join("")}</table>` : "Empty.";
 }
@@ -67,9 +106,40 @@ $("save").onclick = async () => {
     matching_run_at: toIso($("matching_run_at").value), release_at: toIso($("release_at").value)});
   show("Schedule saved."); load();
 };
-$("run").onclick = async () => { const d = await api("/api/admin/run-matching", "POST"); show(`Matched ${d.matched}, unmatched ${d.unmatched}.`); load(); };
+
+$("import").onclick = async () => {
+  const f = $("csv").files[0];
+  if (!f) return show("Choose the CSV file first.", false);
+  const btn = $("import"); btn.disabled = true;
+  try {
+    const r = await api("/api/admin/import-csv?include_tests=" + ($("inctest").checked ? "true" : "false"), "POST", await f.text(), true);
+    $("importOut").innerHTML = `<div class="msg ok">Read ${r.rows_read} rows: <b>${r.imported}</b> new, <b>${r.updated}</b> updated, <b>${r.removed}</b> removed. Now ${r.total_mentees} mentees and ${r.total_mentors} mentors.</div>` +
+      (r.skipped.length ? `<p class="sub">Skipped</p><table><tr><th>Row</th><th>Name</th><th>Why</th></tr>${r.skipped.map(s => `<tr><td>${s.row}</td><td>${esc(s.name)}</td><td>${esc(s.reason)}</td></tr>`).join("")}</table>` : "") +
+      (r.warnings.length ? `<p class="sub">Imported, but check</p><table>${r.warnings.map(w => `<tr><td>${w.row}</td><td>${esc(w.name)}</td><td>${esc(w.warning)}</td></tr>`).join("")}</table>` : "");
+    $("msg").innerHTML = ""; load();
+  } catch (e) { /* api() already showed the error */ }
+  finally { btn.disabled = false; }
+};
+
+$("run").onclick = async () => {
+  const btn = $("run"); btn.disabled = true; btn.textContent = "Running… (can take a minute with AI scoring)";
+  show("Running matching…");
+  try {
+    const d = await api("/api/admin/run-matching", "POST");
+    const fails = d.log.filter(l => l.includes("failed"));
+    show(`Matched ${d.matched}, unmatched ${d.unmatched}. AI open-text scoring used for ${d.ai_scored} of ${d.mentees} mentees` +
+         (d.ai_scored === 0 ? " (no API key set, or every call failed)." : ".") +
+         (fails.length ? "<br><small>" + fails.map(esc).join("<br>") + "</small>" : ""));
+    load();
+  } catch (e) { /* api() already showed the error */ }
+  finally { btn.disabled = false; btn.textContent = "Run matching now"; }
+};
 $("release").onclick = async () => { const d = await api("/api/admin/release", "POST"); show(`Released. ${d.emails_sent} emails queued.`); load(); };
-$("reset").onclick = async () => { await api("/api/admin/reset", "POST"); show("Reset."); load(); };
+$("reset").onclick = async () => { await api("/api/admin/reset", "POST"); show("Matches reset."); load(); };
+$("clear").onclick = async () => {
+  if (!confirm("Remove every imported person, all matches, scores and outbox emails? (Your Google Sheet is not affected.)")) return;
+  await api("/api/admin/clear-imported", "POST"); show("Imported data cleared."); load();
+};
 
 const saved = sessionStorage.getItem("tok"); if (saved) { $("token").value = saved; load().catch(() => {}); }
 </script></main></body></html>
